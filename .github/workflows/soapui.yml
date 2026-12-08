@@ -1,0 +1,125 @@
+name: SoapUI tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: "Override the CountryInfo endpoint (-Pendpoint). Leave empty to use the project default."
+        required: false
+        default: ""
+  schedule:
+    # Weekly run against the live public service: detects contract drift on its side.
+    - cron: "23 13 * * 1"
+
+permissions:
+  contents: read
+  checks: write
+
+env:
+  SOAPUI_VERSION: "5.10.1"
+  SOAPUI_HOME: ${{ github.workspace }}/.soapui
+  PROJECT_FILE: ${{ github.workspace }}/CountryInfo-soapui-project.xml
+  SUITE: CountryInfo-Suite
+  # TestCases that call the mock instead of the real service.
+  # They must stay green when the real endpoint is unreachable (see the guard step).
+  MOCK_TESTCASES: 1
+
+jobs:
+  soapui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache SoapUI
+        id: cache-soapui
+        uses: actions/cache@v4
+        with:
+          path: .soapui
+          key: soapui-${{ env.SOAPUI_VERSION }}-linux
+
+      - name: Install SoapUI ${{ env.SOAPUI_VERSION }}
+        if: steps.cache-soapui.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$SOAPUI_HOME"
+          curl -fsSL "https://dl.eviware.com/soapuios/${SOAPUI_VERSION}/SoapUI-${SOAPUI_VERSION}-linux-bin.tar.gz" \
+            | tar -xz -C "$SOAPUI_HOME" --strip-components=1
+          chmod +x "$SOAPUI_HOME"/bin/*.sh
+
+      - name: Start the MockService
+        run: |
+          # The runner waits for a key press to stop. An open but silent stdin
+          # (tail -f /dev/null) keeps it running in the background.
+          (tail -f /dev/null | "$SOAPUI_HOME/bin/mockservicerunner.sh" "$PROJECT_FILE" > mock.log 2>&1 &)
+          for i in $(seq 1 30); do
+            if curl -fs "http://localhost:8088/mockCountryInfoServiceSoapBinding?WSDL" > /dev/null; then
+              echo "MockService is up on port 8088"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::The MockService did not start"
+          cat mock.log
+          exit 1
+
+      - name: Run the suite
+        env:
+          ENDPOINT: ${{ inputs.endpoint }}
+        run: |
+          OVERRIDE=()
+          if [ -n "$ENDPOINT" ]; then
+            echo "Endpoint override: $ENDPOINT"
+            OVERRIDE=("-Pendpoint=$ENDPOINT")
+          fi
+          "$SOAPUI_HOME/bin/testrunner.sh" -s"$SUITE" -r -j -f"$GITHUB_WORKSPACE/reports" "${OVERRIDE[@]}" "$PROJECT_FILE"
+
+      - name: "Guard: every real-service TestCase must fail on an unreachable endpoint"
+        # Catches steps that still hold a hard-coded URL and ignore ${#Project#endpoint}:
+        # they would stay green while testing the wrong environment.
+        run: |
+          if "$SOAPUI_HOME/bin/testrunner.sh" -s"$SUITE" -r -Pendpoint=http://localhost:9999 "$PROJECT_FILE" > guard.log 2>&1; then
+            echo "::error::The suite stayed green with an unreachable endpoint"
+            exit 1
+          fi
+          summary=$(grep -oE 'Total TestCases: [0-9]+ \([0-9]+ failed\)' guard.log || true)
+          if [ -z "$summary" ]; then
+            echo "::error::No TestCase summary in the guard run"
+            cat guard.log
+            exit 1
+          fi
+          total=$(echo "$summary" | sed -E 's/Total TestCases: ([0-9]+).*/\1/')
+          failed=$(echo "$summary" | sed -E 's/.*\(([0-9]+) failed\)/\1/')
+          expected=$((total - MOCK_TESTCASES))
+          echo "$summary (expected $expected failed)"
+          if [ "$failed" -ne "$expected" ]; then
+            echo "::error::$failed TestCase(s) failed, $expected expected: a real-service step probably ignores \${#Project#endpoint}"
+            grep "failed without assertions" guard.log || true
+            exit 1
+          fi
+
+      - name: Publish test report
+        if: always()
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: reports/*.xml
+          check_name: SoapUI results
+
+      - name: Upload reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soapui-reports
+          path: |
+            reports/
+            mock.log
+            guard.log
+          if-no-files-found: ignore
