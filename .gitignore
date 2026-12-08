@@ -1,0 +1,10 @@
+# Test reports and runner logs
+reports/
+rapports/
+*.log
+
+# SoapUI installed by the CI pipeline
+.soapui/
+
+# SoapUI backup files
+*.xml.backup
